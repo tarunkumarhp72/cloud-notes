@@ -342,12 +342,18 @@ export const App: React.FC = () => {
   const forceCloseTab = (id: string) => {
     const closingTab = useTabsStore.getState().tabs.find((t) => t.id === id);
     if (closingTab && closingTab.content.trim().length > 0) {
+      const existingHistory = useRecentHistoryStore
+        .getState()
+        .items.find((i) => i.id === closingTab.id);
+      const isAlreadySaved =
+        Boolean(closingTab.isCustomTitle) || existingHistory?.status === "saved";
+
       useRecentHistoryStore.getState().recordHistoryItem({
         id: closingTab.id,
         title: closingTab.title || "Untitled",
         content: closingTab.content,
         isMarkdown: closingTab.isMarkdown,
-        status: "closed",
+        status: isAlreadySaved ? "saved" : "closed",
       });
     }
     closeTab(id);
@@ -1339,59 +1345,25 @@ export const App: React.FC = () => {
               await syncEngineRef.current.enqueueMutation(id, "delete", "", 1);
             }
           }}
-          onClearAll={async () => {
-            if (user) {
-              const allTabs = useTabsStore.getState().tabs;
-              const allHist = useRecentHistoryStore.getState().items;
-              const seen = new Set<string>();
-              for (const t of allTabs) {
-                if (t.content.trim()) {
-                  seen.add(t.id);
-                  useRecycleBinStore.getState().moveToRecycleBin({
-                    id: t.id,
-                    title: t.title,
-                    content: t.content,
-                    isMarkdown: t.isMarkdown,
-                    isCustomTitle: Boolean(t.isCustomTitle),
-                  });
-                }
+          onClearAll={async (clearedClosedIds = []) => {
+            // Only remove unsaved closed tab drafts passed in clearedClosedIds; never touch saved notes or open tabs.
+            for (const closedId of clearedClosedIds) {
+              const isOpenSavedTab = useTabsStore
+                .getState()
+                .tabs.some((t) => t.id === closedId && t.isCustomTitle);
+              const isSavedInHistory = useRecentHistoryStore
+                .getState()
+                .items.some((i) => i.id === closedId && i.status === "saved");
+              if (isOpenSavedTab || isSavedInHistory) continue;
+
+              try {
+                await deleteNote(closedId, false);
+              } catch (err) {
+                console.warn("Failed to remove closed draft from IndexedDB:", err);
               }
-              for (const h of allHist) {
-                if (!seen.has(h.id)) {
-                  seen.add(h.id);
-                  useRecycleBinStore.getState().moveToRecycleBin({
-                    id: h.id,
-                    title: h.title,
-                    content: h.content,
-                    isMarkdown: h.isMarkdown,
-                    isCustomTitle: h.status === "saved",
-                  });
-                }
+              if (syncEngineRef.current && user) {
+                await syncEngineRef.current.enqueueMutation(closedId, "delete", "", 1);
               }
-            }
-            useTabsStore.getState().resetTabs();
-            try {
-              const allNotes = await listNotes();
-              for (const n of allNotes) {
-                if (user) {
-                  try {
-                    const parsed = JSON.parse(n.encryptedEnvelope);
-                    useRecycleBinStore.getState().moveToRecycleBin({
-                      id: n.id,
-                      title: parsed.title || "Untitled",
-                      content: parsed.content || "",
-                      isMarkdown: !!parsed.isMarkdown,
-                      isCustomTitle: true,
-                    });
-                  } catch {}
-                }
-                await deleteNote(n.id, false);
-                if (syncEngineRef.current && user) {
-                  await syncEngineRef.current.enqueueMutation(n.id, "delete", "", 1);
-                }
-              }
-            } catch (err) {
-              console.warn("Failed to clear all notes from IndexedDB:", err);
             }
           }}
         />

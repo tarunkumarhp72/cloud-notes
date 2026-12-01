@@ -13,6 +13,7 @@ export interface RecentHistoryState {
   items: RecentHistoryItem[];
   recordHistoryItem: (entry: Omit<RecentHistoryItem, "timestamp"> & { timestamp?: string }) => void;
   removeHistoryItem: (id: string) => void;
+  clearClosedHistory: () => void;
   clearHistory: () => void;
 }
 
@@ -59,6 +60,14 @@ export const useRecentHistoryStore = create<RecentHistoryState>((set) => ({
   removeHistoryItem: (id) => {
     set((state) => {
       const next = state.items.filter((i) => i.id !== id);
+      persistHistory(next);
+      return { items: next };
+    });
+  },
+
+  clearClosedHistory: () => {
+    set((state) => {
+      const next = state.items.filter((i) => i.status !== "closed");
       persistHistory(next);
       return { items: next };
     });

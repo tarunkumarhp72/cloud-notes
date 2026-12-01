@@ -117,8 +117,39 @@ describe("RecentHistoryPage Component", () => {
     });
   });
 
-  it("calls onClearAll and clears all notes when Clear history is clicked", async () => {
+  it("calls onClearAll and clears only closed history while keeping saved notes intact", async () => {
     const onClearAll = vi.fn();
+    useRecentHistoryStore.setState({
+      items: [
+        {
+          id: "closed-1",
+          title: "Untitled",
+          content: "Unsaved draft",
+          isMarkdown: true,
+          status: "closed",
+          timestamp: "2026-11-25T10:30:00Z",
+        },
+        {
+          id: "saved-1",
+          title: "Meeting Minutes",
+          content: "Action items",
+          isMarkdown: false,
+          status: "saved",
+          timestamp: "2026-11-24T09:00:00Z",
+        },
+      ],
+    });
+
+    const mockNotesLoader = vi.fn().mockResolvedValue([
+      {
+        id: "saved-1",
+        title: "Meeting Minutes",
+        content: "Action items",
+        isMarkdown: false,
+        updatedAt: "2026-11-24T09:00:00Z",
+      },
+    ]);
+
     render(
       <RecentHistoryPage
         mode="history"
@@ -127,12 +158,25 @@ describe("RecentHistoryPage Component", () => {
         onOpenFileFromDisk={vi.fn()}
         onReopenNote={vi.fn()}
         onClearAll={onClearAll}
-        notesLoader={vi.fn().mockResolvedValue([])}
+        notesLoader={mockNotesLoader}
       />
     );
 
+    await waitFor(() => {
+      expect(screen.getByText("Meeting Minutes")).toBeDefined();
+      expect(screen.getByText("Untitled")).toBeDefined();
+    });
+
+    // Clear button should NOT appear on Saved Notes tab
+    fireEvent.click(screen.getByRole("button", { name: "Saved Notes" }));
+    expect(screen.queryByRole("button", { name: "Clear history" })).toBeNull();
+
+    // Switch back to All and click Clear history
+    fireEvent.click(screen.getByRole("button", { name: "All" }));
     fireEvent.click(screen.getByRole("button", { name: "Clear history" }));
-    expect(onClearAll).toHaveBeenCalledTimes(1);
-    expect(screen.getByText("No recent or closed notes found.")).toBeDefined();
+
+    expect(onClearAll).toHaveBeenCalledWith(["closed-1"]);
+    expect(screen.queryByText("Untitled")).toBeNull();
+    expect(screen.getByText("Meeting Minutes")).toBeDefined();
   });
 });

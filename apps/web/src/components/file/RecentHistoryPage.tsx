@@ -17,7 +17,7 @@ export interface RecentHistoryPageProps {
     isCustomTitle: boolean;
   }) => void;
   onDeleteNote?: (id: string) => Promise<void> | void;
-  onClearAll?: () => Promise<void> | void;
+  onClearAll?: (clearedClosedIds?: string[]) => Promise<void> | void;
   notesLoader?: () => Promise<SavedNoteSummary[]>;
 }
 
@@ -33,7 +33,7 @@ export const RecentHistoryPage: React.FC<RecentHistoryPageProps> = ({
   onClearAll,
   notesLoader = defaultNotesLoader,
 }) => {
-  const { items: historyItems, removeHistoryItem, clearHistory } = useRecentHistoryStore();
+  const { items: historyItems, removeHistoryItem, clearClosedHistory } = useRecentHistoryStore();
   const [savedNotes, setSavedNotes] = useState<SavedNoteSummary[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
   const [filterMode, setFilterMode] = useState<FilterMode>(mode === "open" ? "saved" : "all");
@@ -57,14 +57,15 @@ export const RecentHistoryPage: React.FC<RecentHistoryPageProps> = ({
     }
 
     for (const saved of savedNotes) {
-      if (!map.has(saved.id)) {
+      const existing = map.get(saved.id);
+      if (!existing || (existing.status === "closed" && saved.title && saved.title !== "Untitled")) {
         map.set(saved.id, {
           id: saved.id,
           title: saved.title,
           content: saved.content,
           isMarkdown: saved.isMarkdown,
           status: "saved",
-          timestamp: saved.updatedAt || new Date().toISOString(),
+          timestamp: saved.updatedAt || existing?.timestamp || new Date().toISOString(),
         });
       }
     }
@@ -107,11 +108,22 @@ export const RecentHistoryPage: React.FC<RecentHistoryPageProps> = ({
     }
   };
 
+  const hasClosedItems = useMemo(
+    () => combinedItems.some((item) => item.status === "closed"),
+    [combinedItems]
+  );
+
   const handleClearAll = async () => {
-    clearHistory();
-    setSavedNotes([]);
+    const closedItems = combinedItems.filter((item) => item.status === "closed");
+    const closedDraftIds = closedItems
+      .filter((item) => item.title === "Untitled" || !savedNotes.some((s) => s.id === item.id))
+      .map((item) => item.id);
+    const closedDraftSet = new Set(closedDraftIds);
+
+    clearClosedHistory();
+    setSavedNotes((prev) => prev.filter((n) => !closedDraftSet.has(n.id)));
     if (onClearAll) {
-      await onClearAll();
+      await onClearAll(closedDraftIds);
     }
   };
 
@@ -245,7 +257,7 @@ export const RecentHistoryPage: React.FC<RecentHistoryPageProps> = ({
               <span className={styles.desktopLabel}>Saved Notes</span>
               <span className={styles.mobileLabel}>Saved</span>
             </button>
-            {combinedItems.length > 0 && (
+            {filterMode !== "saved" && hasClosedItems && (
               <button
                 type="button"
                 className={styles.clearBtn}

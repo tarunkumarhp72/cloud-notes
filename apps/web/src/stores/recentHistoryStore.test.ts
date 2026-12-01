@@ -56,4 +56,25 @@ describe("recentHistoryStore", () => {
     store.clearHistory();
     expect(useRecentHistoryStore.getState().items).toEqual([]);
   });
+
+  it("clearClosedHistory removes only closed tabs and preserves saved notes", () => {
+    const store = useRecentHistoryStore.getState();
+    store.recordHistoryItem({
+      id: "closed-1",
+      title: "Draft",
+      content: "abc",
+      isMarkdown: true,
+      status: "closed",
+    });
+    store.recordHistoryItem({
+      id: "saved-1",
+      title: "Important Note",
+      content: "def",
+      isMarkdown: false,
+      status: "saved",
+    });
+
+    store.clearClosedHistory();
+    expect(useRecentHistoryStore.getState().items.map((i) => i.id)).toEqual(["saved-1"]);
+  });
 });
