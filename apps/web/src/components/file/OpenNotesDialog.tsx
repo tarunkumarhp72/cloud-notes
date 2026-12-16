@@ -1,6 +1,9 @@
 import React, { useState, useEffect, useRef } from "react";
-import { listNotes, saveNote, deleteNote } from "@notepad/core";
+import { listNotes, saveNote, deleteNote, openNoteEnvelope } from "@notepad/core";
 import { webConfig } from "../../config";
+import { getValidAccessToken, fetchWithAuth } from "../../auth/tokenManager";
+import { useVaultStore } from "../../stores/vaultStore";
+import { useRecentHistoryStore } from "../../stores/recentHistoryStore";
 import styles from "./OpenNotesDialog.module.css";
 
 export interface SavedNoteSummary {
@@ -9,6 +12,55 @@ export interface SavedNoteSummary {
   content: string;
   isMarkdown: boolean;
   updatedAt?: string;
+}
+
+export async function decodeEnvelopeForDisplay(
+  rawEnvelope: string,
+  vaultKey: CryptoKey | null
+): Promise<{ title: string; content: string; isMarkdown: boolean; isEncryptedLocked: boolean }> {
+  try {
+    const parsed = JSON.parse(rawEnvelope);
+    if (parsed && parsed.algorithm === "AES-256-GCM" && parsed.ciphertext) {
+      if (vaultKey) {
+        try {
+          const decrypted = await openNoteEnvelope(vaultKey, parsed);
+          return {
+            title: decrypted.title || "Untitled",
+            content: decrypted.content || "",
+            isMarkdown: !!decrypted.isMarkdown,
+            isEncryptedLocked: false,
+          };
+        } catch {
+          return {
+            title: "Encrypted Note",
+            content: rawEnvelope,
+            isMarkdown: false,
+            isEncryptedLocked: true,
+          };
+        }
+      }
+      return {
+        title: "Encrypted Note (Unlock Vault to view)",
+        content: rawEnvelope,
+        isMarkdown: false,
+        isEncryptedLocked: true,
+      };
+    }
+
+    return {
+      title: parsed?.title || "Untitled",
+      content: parsed?.content || "",
+      isMarkdown: !!parsed?.isMarkdown,
+      isEncryptedLocked: false,
+    };
+  } catch {
+    return {
+      title: "Untitled",
+      content: rawEnvelope,
+      isMarkdown: false,
+      isEncryptedLocked: false,
+    };
+  }
 }
 
 export interface OpenNotesDialogProps {
@@ -21,61 +73,66 @@ export interface OpenNotesDialogProps {
 
 export const defaultNotesLoader = async (): Promise<SavedNoteSummary[]> => {
   try {
-    // If online and authenticated, attempt a quick sync pull first so notes from other devices (e.g. mobile) are present
-    const token = typeof window !== "undefined" ? localStorage.getItem("notepad_token") : null;
+    // If online and authenticated, pull latest notes using auto-refreshed JWT so cross-device saves appear
+    const token = typeof window !== "undefined" ? await getValidAccessToken() : null;
     if (token && typeof fetch !== "undefined") {
       try {
         const apiBaseUrl = webConfig.apiBaseUrl;
-        const pullUrl = apiBaseUrl ? `${apiBaseUrl}/api/sync/pull` : "/api/sync/pull";
-        const res = await fetch(pullUrl, {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (res.ok) {
+        const basePullUrl = apiBaseUrl ? `${apiBaseUrl}/api/sync/pull` : "/api/sync/pull";
+        let cursor: string | undefined;
+        let hasMore = true;
+        let page = 0;
+
+        while (hasMore && page < 20) {
+          page++;
+          const url = cursor
+            ? `${basePullUrl}?since=${encodeURIComponent(cursor)}&limit=200`
+            : `${basePullUrl}?limit=200`;
+          const res = await fetchWithAuth(url);
+          if (!res.ok) break;
           const data = await res.json();
-          if (data && Array.isArray(data.notes)) {
-            for (const n of data.notes) {
-              if (n.deleted) {
-                await deleteNote(n.id, false);
-              } else {
-                await saveNote({
-                  id: n.id,
-                  encryptedEnvelope: n.encryptedEnvelope,
-                  version: n.version || 1,
-                  clientUpdatedAt: n.clientUpdatedAt || new Date().toISOString(),
-                  deleted: false,
-                  syncStatus: "synced",
-                });
-              }
+          if (!data || !Array.isArray(data.notes)) break;
+
+          for (const n of data.notes) {
+            if (n.deleted) {
+              await deleteNote(n.id, false);
+              useRecentHistoryStore.getState().removeHistoryItem(n.id);
+            } else {
+              await saveNote({
+                id: n.id,
+                encryptedEnvelope: n.encryptedEnvelope,
+                version: n.version || 1,
+                clientUpdatedAt: n.clientUpdatedAt || new Date().toISOString(),
+                deleted: false,
+                syncStatus: "synced",
+              });
             }
           }
+
+          hasMore = Boolean(data.hasMore && data.cursor && data.cursor !== cursor);
+          cursor = data.cursor;
         }
       } catch {
         // Fall back to local notes if network fails
       }
     }
 
+    const vaultKey = useVaultStore.getState().vaultKey;
     const rawNotes = await listNotes();
-    return rawNotes.map((n) => {
-      let title = "Untitled";
-      let content = "";
-      let isMarkdown = false;
-      try {
-        const parsed = JSON.parse(n.encryptedEnvelope);
-        title = parsed.title || "Untitled";
-        content = parsed.content || "";
-        isMarkdown = !!parsed.isMarkdown;
-      } catch {
-        content = n.encryptedEnvelope;
-      }
+    const summaries: SavedNoteSummary[] = [];
 
-      return {
+    for (const n of rawNotes) {
+      const decoded = await decodeEnvelopeForDisplay(n.encryptedEnvelope, vaultKey);
+      summaries.push({
         id: n.id,
-        title,
-        content,
-        isMarkdown,
+        title: decoded.title,
+        content: decoded.content,
+        isMarkdown: decoded.isMarkdown,
         updatedAt: n.clientUpdatedAt,
-      };
-    });
+      });
+    }
+
+    return summaries;
   } catch (err) {
     console.error("Failed to load notes from IndexedDB:", err);
     return [];

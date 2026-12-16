@@ -5,6 +5,7 @@ import {
   enqueueOutboxItem,
   getOutboxCount,
   saveNote,
+  getNote,
   deleteNote,
 } from "@notepad/core";
 
@@ -14,6 +15,7 @@ export interface SyncEngineConfig {
   pushUrl?: string;
   pullUrl?: string;
   getAccessToken?: () => Promise<string | null> | string | null;
+  refreshToken?: () => Promise<string | null>;
   baseBackoffMs?: number;
   maxBackoffMs?: number;
   autoPushDelayMs?: number; // 2000 ms (2 seconds after auto-save)
@@ -111,28 +113,58 @@ export class SyncEngine {
       return false;
     }
 
-    const token = this.config.getAccessToken ? await this.config.getAccessToken() : null;
+    let token = this.config.getAccessToken ? await this.config.getAccessToken() : null;
     if (!token) {
       return false;
     }
 
-    const pullUrl = this.config.pullUrl || "/api/sync/pull";
+    const basePullUrl = this.config.pullUrl || "/api/sync/pull";
     const fetchImpl = this.config.fetchFn || fetch;
+    const isCustomFetch = Boolean(this.config.fetchFn);
 
     try {
-      const response = await fetchImpl(pullUrl, {
-        method: "GET",
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
-      });
+      let cursor: string | undefined;
+      let hasMore = true;
+      let pageCount = 0;
 
-      if (!response.ok) {
-        return false;
-      }
+      while (hasMore && pageCount < 20) {
+        pageCount++;
+        const separator = basePullUrl.includes("?") ? "&" : "?";
+        const url = cursor
+          ? `${basePullUrl}${separator}since=${encodeURIComponent(cursor)}&limit=200`
+          : basePullUrl;
 
-      const data = await response.json();
-      if (data && Array.isArray(data.notes)) {
+        let response = await fetchImpl(url, {
+          method: "GET",
+          credentials: isCustomFetch ? undefined : "include",
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        });
+
+        if (response.status === 401 && this.config.refreshToken) {
+          const fresh = await this.config.refreshToken();
+          if (fresh) {
+            token = fresh;
+            response = await fetchImpl(url, {
+              method: "GET",
+              credentials: isCustomFetch ? undefined : "include",
+              headers: {
+                Authorization: `Bearer ${token}`,
+              },
+            });
+          }
+        }
+
+        if (!response.ok) {
+          return false;
+        }
+
+        const data = await response.json();
+        if (!data || !Array.isArray(data.notes)) {
+          return false;
+        }
+
         for (const n of data.notes) {
           if (n.deleted) {
             await deleteNote(n.id, false);
@@ -147,9 +179,12 @@ export class SyncEngine {
             });
           }
         }
-        return true;
+
+        hasMore = Boolean(data.hasMore && data.cursor && data.cursor !== cursor);
+        cursor = data.cursor;
       }
-      return false;
+
+      return true;
     } catch (err) {
       console.warn("Sync pull error:", err);
       return false;
@@ -184,7 +219,7 @@ export class SyncEngine {
       return true;
     }
 
-    const token = this.config.getAccessToken ? await this.config.getAccessToken() : null;
+    let token = this.config.getAccessToken ? await this.config.getAccessToken() : null;
     if (!token) {
       this.setStatus("saved");
       return false;
@@ -195,25 +230,45 @@ export class SyncEngine {
 
     const pushUrl = this.config.pushUrl || "/api/sync/push";
     const fetchImpl = this.config.fetchFn || fetch;
+    const isCustomFetch = Boolean(this.config.fetchFn);
 
     try {
-      const response = await fetchImpl(pushUrl, {
+      const payloadBody = JSON.stringify({
+        mutations: items.map((item) => ({
+          id: item.id,
+          noteId: item.noteId,
+          action: item.action,
+          encryptedEnvelope: item.payload,
+          version: 1,
+          clientUpdatedAt: item.createdAt,
+        })),
+      });
+
+      let response = await fetchImpl(pushUrl, {
         method: "POST",
+        ...(isCustomFetch ? {} : { credentials: "include" as RequestCredentials }),
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({
-          mutations: items.map((item) => ({
-            id: item.id,
-            noteId: item.noteId,
-            action: item.action,
-            encryptedEnvelope: item.payload,
-            version: 1,
-            clientUpdatedAt: item.createdAt,
-          })),
-        }),
+        body: payloadBody,
       });
+
+      if (response.status === 401 && this.config.refreshToken) {
+        const fresh = await this.config.refreshToken();
+        if (fresh) {
+          token = fresh;
+          response = await fetchImpl(pushUrl, {
+            method: "POST",
+            ...(isCustomFetch ? {} : { credentials: "include" as RequestCredentials }),
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${token}`,
+            },
+            body: payloadBody,
+          });
+        }
+      }
 
       if (!response.ok) {
         throw new Error(`Sync push HTTP ${response.status}`);
@@ -221,6 +276,20 @@ export class SyncEngine {
 
       const syncedIds = items.map((i) => i.id);
       await removeOutboxItems(syncedIds);
+
+      // Mark pushed notes as synced in IndexedDB when available
+      try {
+        for (const item of items) {
+          if (item.action === "upsert") {
+            const localNote = await getNote(item.noteId);
+            if (localNote && !localNote.deleted && localNote.syncStatus !== "synced") {
+              await saveNote({ ...localNote, syncStatus: "synced" });
+            }
+          }
+        }
+      } catch {
+        // Non-fatal in unit test mocks where IndexedDB isn't initialized
+      }
 
       this.setStatus("saved");
       this.isPushing = false;

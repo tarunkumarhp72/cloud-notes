@@ -13,10 +13,12 @@ export interface RefreshTokenPayload {
 // In production, syncs with Postgres sessions table
 const revokedFamilies = new Set<string>();
 const activeTokenIds = new Map<string, { userId: string; familyId: string; version: number }>();
+const consumedTokenIds = new Set<string>();
 
 export function clearTokenRegistry(): void {
   revokedFamilies.clear();
   activeTokenIds.clear();
+  consumedTokenIds.clear();
 }
 
 function generateId(): string {
@@ -71,8 +73,7 @@ export async function rotateRefreshToken(oldToken: string): Promise<{
     throw new Error("Token replay detected: family revoked. Please log in again.");
   }
 
-  const activeEntry = activeTokenIds.get(jti);
-  if (!activeEntry) {
+  if (consumedTokenIds.has(jti)) {
     // Replay attack: token was already rotated or revoked!
     revokedFamilies.add(familyId);
     throw new Error("Token replay detected: token was already used. All family sessions revoked.");
@@ -80,6 +81,7 @@ export async function rotateRefreshToken(oldToken: string): Promise<{
 
   // Invalidate consumed token
   activeTokenIds.delete(jti);
+  consumedTokenIds.add(jti);
 
   // If email was not stored in refresh token, look up the user's real email
   if (!email) {

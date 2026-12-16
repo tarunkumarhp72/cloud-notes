@@ -170,4 +170,51 @@ describe("SyncEngine (T-034)", () => {
 
     engine.destroy();
   });
+
+  it("refreshes access token on 401 during push and retries successfully", async () => {
+    const outboxMockItem = {
+      id: "mut-401",
+      noteId: "note-401",
+      action: "upsert" as const,
+      payload: "mock-envelope",
+      attempts: 0,
+      createdAt: new Date().toISOString(),
+    };
+
+    vi.mocked(getOutboxItems).mockResolvedValue([outboxMockItem]);
+    vi.mocked(getOutboxCount).mockResolvedValue(0);
+
+    const mockFetch = vi
+      .fn()
+      .mockResolvedValueOnce({ status: 401, ok: false })
+      .mockResolvedValueOnce({
+        status: 200,
+        ok: true,
+        json: async () => ({ status: "ok", synced: [] }),
+      });
+
+    const refreshToken = vi.fn().mockResolvedValue("fresh-token");
+
+    const engine = new SyncEngine({
+      getAccessToken: () => "expired-token",
+      refreshToken,
+      fetchFn: mockFetch as unknown as typeof fetch,
+    });
+
+    const success = await engine.push();
+    expect(success).toBe(true);
+    expect(refreshToken).toHaveBeenCalledTimes(1);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(mockFetch).toHaveBeenLastCalledWith(
+      "/api/sync/push",
+      expect.objectContaining({
+        headers: expect.objectContaining({
+          Authorization: "Bearer fresh-token",
+        }),
+      })
+    );
+    expect(removeOutboxItems).toHaveBeenCalledWith(["mut-401"]);
+
+    engine.destroy();
+  });
 });

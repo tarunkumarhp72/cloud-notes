@@ -24,7 +24,7 @@ import { FindReplaceBar } from "./components/editor/FindReplaceBar";
 import { GoToDialog } from "./components/editor/GoToDialog";
 import { StatusBar } from "./components/statusbar/StatusBar";
 import { CodeMirrorEditorRef } from "./components/editor/CodeMirrorEditor";
-import { listNotes, deleteNote, saveNote, createNoteEnvelope } from "@notepad/core";
+import { listNotes, deleteNote, saveNote, createNoteEnvelope, getOutboxItems } from "@notepad/core";
 import { useNotepadShortcuts } from "./shortcuts/shortcutsDispatcher";
 import { useLocalAutoSave } from "./sync/localAutoSave";
 import { SyncEngine, type SyncStatus } from "./sync/syncEngine";
@@ -32,7 +32,7 @@ import { TabBroadcastSync } from "./sync/broadcast";
 import { networkMonitor } from "./sync/networkStatus";
 import { useVisualViewport } from "./hooks/useVisualViewport";
 import { exportNoteToFile, readFileAsText, useFileDragAndDrop } from "./components/file/fileIo";
-import { OpenNotesDialog } from "./components/file/OpenNotesDialog";
+import { OpenNotesDialog, decodeEnvelopeForDisplay } from "./components/file/OpenNotesDialog";
 import { RecentHistoryPage } from "./components/file/RecentHistoryPage";
 import { RecycleBinPage } from "./components/file/RecycleBinPage";
 import { SaveNoteModal } from "./components/file/SaveNoteModal";
@@ -50,7 +50,7 @@ import { useRecentHistoryStore } from "./stores/recentHistoryStore";
 import { useRecycleBinStore } from "./stores/recycleBinStore";
 import { useSettingsStore } from "./stores/settingsStore";
 import { webConfig } from "./config";
-import { getValidAccessToken, fetchWithAuth } from "./auth/tokenManager";
+import { getValidAccessToken, refreshAccessToken, fetchWithAuth } from "./auth/tokenManager";
 import { GlobalBackupNotification } from "./components/notifications/GlobalBackupNotification";
 import { useBackupProgressStore } from "./stores/backupProgressStore";
 
@@ -179,7 +179,8 @@ export const App: React.FC = () => {
     syncEngineRef.current = new SyncEngine({
       pushUrl: apiBaseUrl ? `${apiBaseUrl}/api/sync/push` : "/api/sync/push",
       pullUrl: apiBaseUrl ? `${apiBaseUrl}/api/sync/pull` : "/api/sync/pull",
-      getAccessToken: () => localStorage.getItem("notepad_token") || null,
+      getAccessToken: () => getValidAccessToken(),
+      refreshToken: () => refreshAccessToken(),
     });
 
     const unsubscribe = syncEngineRef.current.subscribe((status) => {
@@ -392,7 +393,7 @@ export const App: React.FC = () => {
       isMarkdown: tab.isMarkdown,
       status: "saved",
     });
-    setSyncStatus("saved");
+    setSyncStatus(user ? "saving" : "saved");
 
     if (alsoDownload) {
       exportNoteToFile(chosenTitle, tab.content, tab.isMarkdown);
@@ -429,7 +430,7 @@ export const App: React.FC = () => {
         version: 1,
         clientUpdatedAt: new Date().toISOString(),
         deleted: false,
-        syncStatus: user ? "pending" : "synced",
+        syncStatus: "pending",
       });
     } catch (err) {
       console.warn("Failed to save note locally to IndexedDB:", err);
@@ -437,7 +438,7 @@ export const App: React.FC = () => {
 
     if (syncEngineRef.current && user) {
       await syncEngineRef.current.enqueueMutation(tabId, "upsert", envelopePayload, 1);
-      syncEngineRef.current.push();
+      await syncEngineRef.current.push();
     }
   };
 
@@ -510,33 +511,47 @@ export const App: React.FC = () => {
     return null;
   });
 
-  // Pulls remote notes from Supabase sync API and populates IndexedDB & Recent History
+  // Syncs local pending notes to cloud first, then pulls remote notes into IndexedDB & Recent History
   const syncFromCloud = useCallback(async () => {
     if (!syncEngineRef.current || !user) return;
     try {
+      // 1. Flush any queued outbox mutations first
+      await syncEngineRef.current.push();
+
+      // 2. Reconcile any locally saved notes marked "pending" not yet queued in outbox
+      const outboxItems = await getOutboxItems(100);
+      const queuedIds = new Set(outboxItems.map((i) => i.noteId));
+      const existingLocal = await listNotes();
+      let enqueuedPending = false;
+      const vKey = useVaultStore.getState().vaultKey;
+
+      for (const n of existingLocal) {
+        if (n.syncStatus === "pending" && !n.deleted && !queuedIds.has(n.id)) {
+          const decoded = await decodeEnvelopeForDisplay(n.encryptedEnvelope, vKey);
+          if (decoded.title !== "Untitled" || decoded.content.trim().length > 0) {
+            await syncEngineRef.current.enqueueMutation(n.id, "upsert", n.encryptedEnvelope, n.version || 1);
+            enqueuedPending = true;
+          }
+        }
+      }
+      if (enqueuedPending) {
+        await syncEngineRef.current.push();
+      }
+
+      // 3. Pull all remote notes from Supabase database
       const pulled = await syncEngineRef.current.pull();
       if (pulled) {
         const localNotes = await listNotes();
         for (const n of localNotes) {
-          try {
-            const parsed = JSON.parse(n.encryptedEnvelope);
-            const title = parsed.title || "Untitled";
-            const content = parsed.content || "";
-            const isMarkdown = !!parsed.isMarkdown;
+          const decoded = await decodeEnvelopeForDisplay(n.encryptedEnvelope, vKey);
+          if (decoded.title !== "Untitled" || decoded.content.trim().length > 0) {
             useRecentHistoryStore.getState().recordHistoryItem({
               id: n.id,
-              title,
-              content,
-              isMarkdown,
+              title: decoded.title,
+              content: decoded.content,
+              isMarkdown: decoded.isMarkdown,
               status: "saved",
-            });
-          } catch {
-            useRecentHistoryStore.getState().recordHistoryItem({
-              id: n.id,
-              title: "Encrypted Note",
-              content: n.encryptedEnvelope,
-              isMarkdown: false,
-              status: "saved",
+              timestamp: n.clientUpdatedAt,
             });
           }
         }
@@ -546,12 +561,12 @@ export const App: React.FC = () => {
     }
   }, [user]);
 
-  // Automatically trigger cloud pull whenever a user logs in or mounts
+  // Automatically trigger cloud push/pull whenever a user logs in, mounts, or unlocks Vault
   useEffect(() => {
     if (user && syncEngineRef.current) {
       syncFromCloud();
     }
-  }, [user, syncFromCloud]);
+  }, [user, isVaultLocked, syncFromCloud]);
 
   const [charLimitNotice, setCharLimitNotice] = useState<{ limit: number; isGuest: boolean } | null>(null);
 
@@ -588,6 +603,7 @@ export const App: React.FC = () => {
         if (localStorage.getItem("notepad_user")) {
           setUser(null);
           localStorage.removeItem("notepad_user");
+          localStorage.removeItem("notepad_refresh_token");
         }
         return;
       }
@@ -739,6 +755,9 @@ export const App: React.FC = () => {
             localStorage.setItem("notepad_user", JSON.stringify(data.user));
             if (data.accessToken) {
               localStorage.setItem("notepad_token", data.accessToken);
+            }
+            if (data.refreshToken) {
+              localStorage.setItem("notepad_refresh_token", data.refreshToken);
             }
             setShowSignIn(false);
           }
@@ -1173,6 +1192,7 @@ export const App: React.FC = () => {
                 try {
                   localStorage.removeItem("notepad_user");
                   localStorage.removeItem("notepad_token");
+                  localStorage.removeItem("notepad_refresh_token");
                   localStorage.removeItem("notepad_drive_status");
                 } catch {}
                 try {
@@ -1568,8 +1588,8 @@ export const App: React.FC = () => {
         zoomLevel={zoomLevel}
         lineEnding="Windows (CRLF)"
         encoding="UTF-8"
-        syncStatus={syncStatus === "sync_failed" ? "saved" : syncStatus}
-        onRetrySync={() => syncEngineRef.current?.push()}
+        syncStatus={user ? syncStatus : "saved"}
+        onRetrySync={() => syncFromCloud()}
         onGoToClick={() => setIsGoToOpen(true)}
         onZoomClick={() => setZoomLevel(100)}
       />
