@@ -213,10 +213,38 @@ export class SyncEngine {
       return false;
     }
 
-    const items = await getOutboxItems(50);
-    if (items.length === 0) {
+    const allItems = await getOutboxItems(50);
+    if (allItems.length === 0) {
       this.setStatus("saved");
       return true;
+    }
+
+    // Discard malformed empty-payload upsert poison pills if any exist
+    const emptyUpsertIds = allItems
+      .filter((i) => i.action === "upsert" && !i.payload)
+      .map((i) => i.id);
+    if (emptyUpsertIds.length > 0) {
+      await removeOutboxItems(emptyUpsertIds);
+    }
+
+    const validItems = allItems.filter((i) => i.action === "delete" || Boolean(i.payload));
+    if (validItems.length === 0) {
+      this.setStatus("saved");
+      return true;
+    }
+
+    // Chunk by byte budget (~1 MB) & item count (max 15) to stay well below serverless body limits
+    const MAX_BATCH_BYTES = 1_000_000;
+    const MAX_BATCH_COUNT = 15;
+    const items: typeof validItems = [];
+    let batchBytes = 0;
+    for (const item of validItems) {
+      const itemSize = (item.payload?.length || 0) + 256;
+      if (items.length > 0 && (items.length >= MAX_BATCH_COUNT || batchBytes + itemSize > MAX_BATCH_BYTES)) {
+        break;
+      }
+      items.push(item);
+      batchBytes += itemSize;
     }
 
     let token = this.config.getAccessToken ? await this.config.getAccessToken() : null;
@@ -238,7 +266,7 @@ export class SyncEngine {
           id: item.id,
           noteId: item.noteId,
           action: item.action,
-          encryptedEnvelope: item.payload,
+          encryptedEnvelope: item.payload || "",
           version: 1,
           clientUpdatedAt: item.createdAt,
         })),

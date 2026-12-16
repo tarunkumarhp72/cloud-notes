@@ -87,6 +87,67 @@ describe("Sync Endpoints (/sync)", () => {
       expect(data.cursor).toBeDefined();
     });
 
+    it("accepts batch containing delete mutation with empty encryptedEnvelope alongside upserts", async () => {
+      const upsertEnvelope = JSON.stringify({ title: "Saved Note", content: "Hello", isMarkdown: true });
+
+      const res = await app.request("/sync/push", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token1}`,
+        },
+        body: JSON.stringify({
+          mutations: [
+            {
+              id: "mut-del-1",
+              noteId: "note-deleted-1",
+              action: "delete",
+              encryptedEnvelope: "",
+              version: 1,
+              clientUpdatedAt: "2026-12-01T06:44:16.940Z",
+            },
+            {
+              id: "mut-up-1",
+              noteId: "note-saved-1",
+              action: "upsert",
+              encryptedEnvelope: upsertEnvelope,
+              version: 1,
+              clientUpdatedAt: "2026-12-03T10:54:57.072Z",
+            },
+          ],
+        }),
+      });
+
+      expect(res.status).toBe(200);
+      const data = await res.json();
+      expect(data.status).toBe("ok");
+      expect(data.synced).toHaveLength(2);
+    });
+
+    it("rejects upsert mutation with empty encryptedEnvelope", async () => {
+      const res = await app.request("/sync/push", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token1}`,
+        },
+        body: JSON.stringify({
+          mutations: [
+            {
+              id: "mut-bad-upsert",
+              noteId: "note-bad",
+              action: "upsert",
+              encryptedEnvelope: "",
+              version: 1,
+              clientUpdatedAt: "2026-12-03T10:54:57.072Z",
+            },
+          ],
+        }),
+      });
+
+      expect(res.status).toBe(400);
+    });
+
     it("increments version on subsequent update for the same note", async () => {
       const payloadEnvelope = JSON.stringify({ ciphertext: "rev-1" });
       const payloadEnvelope2 = JSON.stringify({ ciphertext: "rev-2" });
