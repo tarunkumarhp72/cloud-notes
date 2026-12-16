@@ -106,6 +106,7 @@ export const syncHandlers = {
               client_updated_at = EXCLUDED.client_updated_at,
               deleted = FALSE,
               updated_at = NOW()
+            WHERE encrypted_notes.user_id = ${userId}
             RETURNING id, version, updated_at
           `;
 

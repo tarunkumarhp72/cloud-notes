@@ -136,8 +136,9 @@ authRouter.post("/google", async (c) => {
         displayName = rows[0].display_name || displayName;
         avatarUrl = rows[0].avatar_url || avatarUrl;
       }
-    } catch {
-      // In tests or offline mode, continue with generated userId
+    } catch (err) {
+      console.error("Failed to persist authenticated user in database:", err);
+      return c.json({ error: "Database temporarily unavailable. Please try again shortly." }, 503);
     }
   }
 
@@ -155,6 +156,7 @@ authRouter.post("/google", async (c) => {
 
   return c.json({
     accessToken,
+    refreshToken,
     user: {
       id: userId,
       email,
@@ -256,7 +258,12 @@ authRouter.get("/callback", async (c) => {
           displayName = rows[0].display_name || displayName;
           avatarUrl = rows[0].avatar_url || avatarUrl;
         }
-      } catch {}
+      } catch (err) {
+        console.error("OAuth callback user database error:", err);
+        return c.redirect(
+          `${frontendOrigin}/?error=${encodeURIComponent("Database temporarily unavailable. Please try again.")}`
+        );
+      }
     }
 
     const accessToken = await signAccessToken(userId, email);
@@ -308,6 +315,7 @@ authRouter.post("/refresh", async (c) => {
 
     return c.json({
       accessToken: rotated.newAccessToken,
+      refreshToken: rotated.newRefreshToken,
       userId: rotated.userId,
     });
   } catch (err) {

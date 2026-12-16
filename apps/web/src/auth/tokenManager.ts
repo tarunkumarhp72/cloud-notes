@@ -21,25 +21,52 @@ export function isTokenExpired(token: string): boolean {
   }
 }
 
+const REFRESH_TOKEN_KEY = "notepad_refresh_token";
+let inflightRefreshPromise: Promise<string | null> | null = null;
+
 /**
- * Attempts to silently refresh the access token via the HTTP-only 15-day refresh cookie.
+ * Attempts to silently refresh the access token via the HTTP-only 15-day refresh cookie
+ * or stored X-Refresh-Token header (needed when frontend & API are on separate .vercel.app origins).
  */
 export async function refreshAccessToken(apiBaseUrl = webConfig.apiBaseUrl): Promise<string | null> {
-  try {
-    const res = await fetch(`${apiBaseUrl}/auth/refresh`, {
-      method: "POST",
-      credentials: "include",
-    });
-    if (!res.ok) return null;
-    const data = await res.json();
-    if (data?.accessToken && typeof window !== "undefined") {
-      localStorage.setItem("notepad_token", data.accessToken);
-      return data.accessToken;
-    }
-  } catch {
-    // Network errors or offline mode
+  if (inflightRefreshPromise) {
+    return inflightRefreshPromise;
   }
-  return null;
+
+  inflightRefreshPromise = (async () => {
+    try {
+      const storedRefresh =
+        typeof window !== "undefined" ? localStorage.getItem(REFRESH_TOKEN_KEY) : null;
+      const headers: Record<string, string> = {};
+      if (storedRefresh) {
+        headers["X-Refresh-Token"] = storedRefresh;
+      }
+
+      const res = await fetch(`${apiBaseUrl}/auth/refresh`, {
+        method: "POST",
+        credentials: "include",
+        headers,
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (data?.accessToken && typeof window !== "undefined") {
+        localStorage.setItem("notepad_token", data.accessToken);
+        if (data.refreshToken) {
+          localStorage.setItem(REFRESH_TOKEN_KEY, data.refreshToken);
+        }
+        return data.accessToken;
+      }
+    } catch {
+      // Network errors or offline mode
+    }
+    return null;
+  })();
+
+  try {
+    return await inflightRefreshPromise;
+  } finally {
+    inflightRefreshPromise = null;
+  }
 }
 
 /**
