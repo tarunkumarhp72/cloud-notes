@@ -6,14 +6,29 @@ import { config } from "../config.js";
 
 export const syncRouter = new Hono();
 
-export const SyncPushMutationSchema = z.object({
-  id: z.string().min(1, "Mutation ID is required"),
-  noteId: z.string().min(1, "Note ID is required"),
-  action: z.enum(["upsert", "delete"]),
-  encryptedEnvelope: z.string().min(1, "Encrypted envelope is required").max(config.limits.maxNotePayloadBytes, `Note size exceeds maximum ${config.limits.maxNotePayloadBytes / 1_000_000}MB limit`),
-  version: z.number().int().nonnegative().optional().default(1),
-  clientUpdatedAt: z.string().min(1, "Client updated at is required"),
-});
+export const SyncPushMutationSchema = z
+  .object({
+    id: z.string().min(1, "Mutation ID is required"),
+    noteId: z.string().min(1, "Note ID is required"),
+    action: z.enum(["upsert", "delete"]),
+    encryptedEnvelope: z
+      .string()
+      .max(
+        config.limits.maxNotePayloadBytes,
+        `Note size exceeds maximum ${config.limits.maxNotePayloadBytes / 1_000_000}MB limit`
+      )
+      .optional()
+      .default(""),
+    version: z.number().int().nonnegative().optional().default(1),
+    clientUpdatedAt: z.string().min(1, "Client updated at is required"),
+  })
+  .refine(
+    (data) => data.action === "delete" || data.encryptedEnvelope.length > 0,
+    {
+      message: "Encrypted envelope is required for upsert",
+      path: ["encryptedEnvelope"],
+    }
+  );
 
 export const SyncPushRequestSchema = z.object({
   mutations: z.array(SyncPushMutationSchema).min(1, "At least one mutation is required"),
